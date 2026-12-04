@@ -196,7 +196,10 @@ pub fn fixture_bindings_for_parameter<'db>(
     // takes precedence over both. Plugins registered later during collection, such as those named
     // by test modules, take precedence over it. As an approximation, we search it before all
     // plugins named through `pytest_plugins`.
-    if let Some(plugin) = pytest_legacy_tmpdir_plugin(db, request_file.program(db)) {
+    let program = request_file.program(db);
+    if matches!(request.name.as_str(), "tmpdir" | "tmpdir_factory")
+        && let Some(plugin) = pytest_legacy_tmpdir_plugin(db, program)
+    {
         let bindings = bindings_in_search_scope(db, &request, FixtureSearchScope::Class(plugin));
         if !bindings.is_empty() {
             return bindings;
@@ -220,22 +223,27 @@ pub fn fixture_bindings_for_parameter<'db>(
         }
     }
 
-    // Finally, search installed core plugins in reverse registration order.
-    for plugin in pytest_global_plugin_files(db, request_file.program(db))
-        .iter()
-        .rev()
+    // Finally, look up the fixture only in the core plugin that provides it.
+    let Some(plugin) = core_fixture_plugin(db, program, &request.name) else {
+        return Box::default();
+    };
+
+    // Built-in fixtures normally use their Python name. Look up just that binding to avoid
+    // following unrelated imports in the plugin. We assume no other attribute of the same
+    // core plugin overrides it with `@fixture(name=...)`.
+    let scope = global_scope(db, plugin);
+    if let [exposure] = fixture_exposures_for_name_in_scope(db, scope, request.name.clone())
+        && request.matches(exposure)
     {
-        let bindings = bindings_in_search_scope(
-            db,
-            &request,
-            FixtureSearchScope::Scope(global_scope(db, *plugin)),
-        );
-        if !bindings.is_empty() {
-            return bindings;
-        }
+        return Box::new([FixtureBinding {
+            request: request.parameter_definition,
+            fixture: exposure.fixture,
+            exposures: Box::new([exposure.clone()]),
+        }]);
     }
 
-    Box::default()
+    // An explicit `@fixture(name=...)` can expose a different Python binding.
+    bindings_in_search_scope(db, &request, FixtureSearchScope::Scope(scope))
 }
 
 /// A pytest fixture request and the fixture selected by static fixture lookup.
@@ -638,6 +646,41 @@ fn pytest_global_plugin_files_from_config<'db>(
     plugins.into_boxed_slice()
 }
 
+/// Returns the default plugin that provides the requested [built-in fixture], if registered.
+/// We skip unknown names to avoid loading every plugin for an unresolved parameter.
+/// Update this mapping when pytest adds or moves a fixture.
+///
+/// [built-in fixture]: https://github.com/pytest-dev/pytest/blob/9.2.0/doc/en/builtin.rst#L17-L280
+fn core_fixture_plugin<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+    name: &str,
+) -> Option<ProgramFile<'db>> {
+    let plugin = match name {
+        "cache" => "_pytest.cacheprovider",
+        "capfd" | "capfdbinary" | "capsys" | "capsysbinary" | "capteesys" => "_pytest.capture",
+        "doctest_namespace" => "_pytest.doctest",
+        "pytestconfig" => "_pytest.fixtures",
+        "record_property" | "record_testsuite_property" | "record_xml_attribute" => {
+            "_pytest.junitxml"
+        }
+        "caplog" => "_pytest.logging",
+        "monkeypatch" => "_pytest.monkeypatch",
+        "recwarn" => "_pytest.recwarn",
+        "subtests" => "_pytest.subtests",
+        // Pytest 7 moved `tmpdir` and `tmpdir_factory` to `LegacyTmpdirPlugin`.
+        "tmp_path" | "tmp_path_factory" | "tmpdir" | "tmpdir_factory" => "_pytest.tmpdir",
+        _ => return None,
+    };
+
+    let plugin = ModuleName::new_static(plugin)?;
+    let module = resolve_real_module_confident(db, program.resolver_environment(db), &plugin)?;
+    let file = program.program_file(db, module.file(db)?);
+    pytest_global_plugin_files(db, program)
+        .contains(&file)
+        .then_some(file)
+}
+
 /// Returns pytest's dynamically registered legacy temporary-directory plugin class.
 #[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]
 fn pytest_legacy_tmpdir_plugin<'db>(
@@ -671,6 +714,13 @@ struct FixtureRequest<'db> {
     parameter_definition: Definition<'db>,
     function_definition: Definition<'db>,
     name: Name,
+}
+
+impl<'db> FixtureRequest<'db> {
+    fn matches(&self, exposure: &FixtureExposure<'db>) -> bool {
+        // A fixture can request the fixture it overrides, but it cannot satisfy its own request.
+        self.name == exposure.name && self.function_definition != exposure.fixture
+    }
 }
 
 /// Function-level information shared by all possible fixture requests in a signature.
@@ -1221,11 +1271,7 @@ fn bindings_in_search_scope<'db>(
             }
 
             for exposure in &name_candidate.exposures {
-                // Request must match public name of the fixture
-                if request.name != exposure.name
-                    // A fixture definition cannot fulfill a request for itself
-                    || request.function_definition == exposure.fixture
-                {
+                if !request.matches(exposure) {
                     continue;
                 }
 
@@ -1809,16 +1855,42 @@ fn static_string_sequence_from_expression<'db>(
     definition: Definition<'db>,
     expression: &ast::Expr,
 ) -> Option<Vec<String>> {
+    let sequence = |expr: &ast::Expr| static_string_sequence_from_expression(db, definition, expr);
     if let ast::Expr::BinOp(binary) = expression
         && binary.op == ast::Operator::Add
     {
-        let mut strings = static_string_sequence_from_expression(db, definition, &binary.left)?;
-        strings.extend(static_string_sequence_from_expression(
-            db,
-            definition,
-            &binary.right,
-        )?);
+        let mut strings = sequence(&binary.left)?;
+        strings.extend(sequence(&binary.right)?);
         return Some(strings);
+    }
+
+    // Pytest 6 and 7 unpack a conditional list into `default_plugins`. The inferred
+    // list type loses its elements, so follow the version check before unpacking.
+    // In user code, conditions like `TYPE_CHECKING` can differ at runtime.
+    if let ast::Expr::If(conditional) = expression
+        && pytest_config_file(db, definition.program(db)) == Some(definition.program_file(db))
+        && let Some(test) =
+            definition_expression_type(db, definition, &conditional.test).as_bool_literal()
+    {
+        let branch = if test {
+            &conditional.body
+        } else {
+            &conditional.orelse
+        };
+        return sequence(branch);
+    }
+
+    if let ast::Expr::Tuple(tuple) = expression {
+        let mut names = Vec::with_capacity(tuple.elts.len());
+        for element in &tuple.elts {
+            if let ast::Expr::Starred(starred) = element {
+                names.extend(sequence(&starred.value)?);
+            } else {
+                let ty = definition_expression_type(db, definition, element);
+                names.push(ty.as_string_literal()?.value(db).to_owned());
+            }
+        }
+        return Some(names);
     }
 
     let environment = ProgramEnvironment::from_definition(definition);
@@ -3467,7 +3539,16 @@ def resource(): ...
                     def resource(): ...
                     "#,
                 ),
-                ("/src/test_example.py", "def test_use(resource): ..."),
+                (
+                    "/src/test_example.py",
+                    r#"
+                    from typing import TYPE_CHECKING
+
+                    pytest_plugins = ["custom_fixtures"] if TYPE_CHECKING else []
+
+                    def test_use(resource): ...
+                    "#,
+                ),
             ],
         );
 
@@ -3676,7 +3757,7 @@ def resource(): ...
                     def module_override(): ...
 
                     @pytest.fixture
-                    def core_value(): ...
+                    def tmp_path(): ...
                     "#,
                 ),
                 (
@@ -3696,7 +3777,7 @@ def resource(): ...
                     @pytest.fixture
                     def module_override(): ...
 
-                    def test_use(conftest_override, module_override, core_value): ...
+                    def test_use(conftest_override, module_override, tmp_path): ...
                     "#,
                 ),
             ],
@@ -3713,8 +3794,8 @@ def resource(): ...
             "/src/tests/test_example.py",
             "module_override",
         );
-        // The installed core plugins also define `core_value`.
-        test_use.assert_fixture("core_value", "/src/custom_fixtures.py", "core_value");
+        // The installed tmpdir plugin also defines `tmp_path`.
+        test_use.assert_fixture("tmp_path", "/src/custom_fixtures.py", "tmp_path");
     }
 
     #[test]
@@ -3966,56 +4047,28 @@ def resource(): ...
     }
 
     #[test]
-    fn resolves_installed_core_plugins_in_registration_order() {
+    fn resolves_core_fixtures_only_in_their_registered_plugins() {
         let test = PytestTestCase::new(
             "/src/test_example.py",
-            r#"
-def test_use(core_value, tmp_path, tmpdir, unused_fixture, request): ...
-"#,
+            "def test_use(core_value, tmp_path, tmpdir, tmp_path_factory, request): ...",
         );
 
         let test_use = test.function("test_use");
+        test_use.assert_fixture(
+            "tmp_path",
+            "/.venv/lib/python3.13/site-packages/_pytest/tmpdir.py",
+            "tmp_path",
+        );
+        test_use.assert_fixture(
+            "tmpdir",
+            "/.venv/lib/python3.13/site-packages/_pytest/legacypath.py",
+            "LegacyTmpdirPlugin.tmpdir",
+        );
 
-        assert_snapshot!(test_use.fixture_resolution("core_value"), @"
-        info[pytest-fixture]: Resolve fixture for parameter
-         --> src/test_example.py:2:14
-          |
-        2 | def test_use(core_value, tmp_path, tmpdir, unused_fixture, request): ...
-          |              ^^^^^^^^^^ fixture requested here
-        info: Found 1 fixture
-         --> .venv/lib/python3.13/site-packages/_pytest/override.py:5:5
-          |
-        5 | def core_value(): ...
-          |     ----------
-        ");
-
-        assert_snapshot!(test_use.fixture_resolution("tmp_path"), @"
-        info[pytest-fixture]: Resolve fixture for parameter
-         --> src/test_example.py:2:26
-          |
-        2 | def test_use(core_value, tmp_path, tmpdir, unused_fixture, request): ...
-          |                          ^^^^^^^^ fixture requested here
-        info: Found 1 fixture
-         --> .venv/lib/python3.13/site-packages/_pytest/tmpdir.py:5:5
-          |
-        5 | def tmp_path(): ...
-          |     --------
-        ");
-
-        assert_snapshot!(test_use.fixture_resolution("tmpdir"), @"
-        info[pytest-fixture]: Resolve fixture for parameter
-         --> src/test_example.py:2:36
-          |
-        2 | def test_use(core_value, tmp_path, tmpdir, unused_fixture, request): ...
-          |                                    ^^^^^^ fixture requested here
-        info: Found 1 fixture
-         --> .venv/lib/python3.13/site-packages/_pytest/legacypath.py:7:9
-          |
-        7 |     def tmpdir(): ...
-          |         ------
-        ");
-
-        assert_snapshot!(test_use.fixture_resolution("unused_fixture"), @"No fixture resolved for parameter `unused_fixture`");
+        // Only the tmpdir plugin can provide `tmp_path` and `tmp_path_factory`, even
+        // though the override plugin registers both names. We ignore unknown names.
+        assert_snapshot!(test_use.fixture_resolution("core_value"), @"No fixture resolved for parameter `core_value`");
+        assert_snapshot!(test_use.fixture_resolution("tmp_path_factory"), @"No fixture resolved for parameter `tmp_path_factory`");
         assert_snapshot!(test_use.fixture_resolution("request"), @"No fixture resolved for parameter `request`");
         assert_eq!(
             test.global_plugin_files(),
@@ -4029,55 +4082,86 @@ def test_use(core_value, tmp_path, tmpdir, unused_fixture, request): ...
     }
 
     #[test]
-    fn updating_core_plugin_registry_updates_fixture_resolution() {
-        let mut test = PytestTestCase::with_config(
+    fn resolves_tmpdir_fixtures_before_pytest_7() {
+        let plugin = "/.venv/lib/python3.13/site-packages/_pytest/tmpdir.py";
+        let test = PytestTestCase::with_config(
             "/src/test_example.py",
-            &[(
-                "/src/test_example.py",
-                r#"
-def test_use(core_value, tmp_path): ...
-"#,
-            )],
+            &[
+                (
+                    "/src/test_example.py",
+                    "def test_use(tmpdir, tmpdir_factory): ...",
+                ),
+                (
+                    plugin,
+                    r#"
+                    import pytest
+
+                    @pytest.fixture
+                    def tmpdir(): ...
+
+                    @pytest.fixture
+                    def tmpdir_factory(): ...
+                    "#,
+                ),
+            ],
             r#"
-essential_plugins = ("baseplugin",)
-additional_plugins = ()
-default_plugins = essential_plugins + additional_plugins
-"#,
+            import sys
+
+            essential_plugins = ("tmpdir",)
+            default_plugins = essential_plugins + (
+                *(["unraisableexception", "threadexception"] if sys.version_info >= (3, 8) else []),
+            )
+            "#,
         );
 
-        assert_snapshot!(test.function("test_use").fixture_resolution("core_value"), @"
-        info[pytest-fixture]: Resolve fixture for parameter
-         --> src/test_example.py:2:14
-          |
-        2 | def test_use(core_value, tmp_path): ...
-          |              ^^^^^^^^^^ fixture requested here
-        info: Found 1 fixture
-         --> .venv/lib/python3.13/site-packages/_pytest/baseplugin.py:5:5
-          |
-        5 | def core_value(): ...
-          |     ----------
-        ");
+        let test_use = test.function("test_use");
+        for name in ["tmpdir", "tmpdir_factory"] {
+            test_use.assert_fixture(name, plugin, name);
+        }
+    }
 
-        test.write_file(
-            "/.venv/lib/python3.13/site-packages/_pytest/config/__init__.py",
-            r#"
-default_plugins = ("tmpdir",)
-"#,
+    #[test]
+    fn resolves_a_builtin_fixture_by_its_explicit_name() {
+        let plugin = "/.venv/lib/python3.13/site-packages/_pytest/capture.py";
+        let test = PytestTestCase::with_config(
+            "/src/test_example.py",
+            &[
+                ("/src/test_example.py", "def test_use(capsys): ..."),
+                (
+                    plugin,
+                    r#"
+                    import pytest
+
+                    @pytest.fixture(name="other")
+                    def capsys(): ...
+
+                    @pytest.fixture(name="capsys")
+                    def capture(): ...
+                    "#,
+                ),
+            ],
+            "default_plugins = ('capture',)",
         );
 
-        assert_snapshot!(test.function("test_use").fixture_resolution("core_value"), @"No fixture resolved for parameter `core_value`");
-        assert_snapshot!(test.function("test_use").fixture_resolution("tmp_path"), @"
-        info[pytest-fixture]: Resolve fixture for parameter
-         --> src/test_example.py:2:26
-          |
-        2 | def test_use(core_value, tmp_path): ...
-          |                          ^^^^^^^^ fixture requested here
-        info: Found 1 fixture
-         --> .venv/lib/python3.13/site-packages/_pytest/tmpdir.py:5:5
-          |
-        5 | def tmp_path(): ...
-          |     --------
-        ");
+        test.function("test_use")
+            .assert_fixture("capsys", plugin, "capture");
+    }
+
+    #[test]
+    fn updating_core_plugin_registry_updates_fixture_resolution() {
+        let mut test = PytestTestCase::new("/src/test_example.py", "def test_use(tmp_path): ...");
+        let config = "/.venv/lib/python3.13/site-packages/_pytest/config/__init__.py";
+        let plugin = "/.venv/lib/python3.13/site-packages/_pytest/tmpdir.py";
+
+        test.function("test_use")
+            .assert_fixture("tmp_path", plugin, "tmp_path");
+
+        test.write_file(config, "default_plugins = ()");
+        assert_snapshot!(test.function("test_use").fixture_resolution("tmp_path"), @"No fixture resolved for parameter `tmp_path`");
+
+        test.write_file(config, "default_plugins = ('tmpdir',)");
+        test.function("test_use")
+            .assert_fixture("tmp_path", plugin, "tmp_path");
     }
 
     #[test]
@@ -4085,52 +4169,32 @@ default_plugins = ("tmpdir",)
         let test = PytestTestCase::new(
             "/src/test_example.py",
             r#"
-import pytest
+            import pytest
 
-@pytest.fixture
-def core_value(): ...
+            @pytest.fixture
+            def tmp_path(): ...
 
-def test_use(core_value): ...
-"#,
+            def test_use(tmp_path): ...
+            "#,
         );
-
-        let test_use = test.function("test_use");
-
-        assert_snapshot!(test_use.fixture_resolution("core_value"), @"
-        info[pytest-fixture]: Resolve fixture for parameter
-         --> src/test_example.py:7:14
-          |
-        7 | def test_use(core_value): ...
-          |              ^^^^^^^^^^ fixture requested here
-        info: Found 1 fixture
-         --> src/test_example.py:5:5
-          |
-        5 | def core_value(): ...
-          |     ----------
-        ");
+        test.function("test_use")
+            .assert_fixture("tmp_path", "/src/test_example.py", "tmp_path");
     }
 
     #[test]
     fn declines_dynamic_core_plugin_registries() {
         let test = PytestTestCase::with_config(
             "/src/test_example.py",
-            &[(
-                "/src/test_example.py",
-                r#"
-def test_use(core_value): ...
-"#,
-            )],
+            &[("/src/test_example.py", "def test_use(tmp_path): ...")],
             r#"
-def plugins() -> tuple[str, ...]:
-    return ("baseplugin",)
+            def plugins() -> tuple[str, ...]:
+                return ("tmpdir",)
 
-default_plugins = plugins()
-"#,
+            default_plugins = plugins()
+            "#,
         );
 
-        let test_use = test.function("test_use");
-
-        assert_snapshot!(test_use.fixture_resolution("core_value"), @"No fixture resolved for parameter `core_value`");
+        assert_snapshot!(test.function("test_use").fixture_resolution("tmp_path"), @"No fixture resolved for parameter `tmp_path`");
     }
 
     #[test]
@@ -4628,15 +4692,12 @@ from _pytest.fixtures import fixture
 
 @fixture
 def core_value(): ...
-"#,
-            )
-            .with_file(
-                "/.venv/lib/python3.13/site-packages/_pytest/unused.py",
-                r#"
-from _pytest.fixtures import fixture
 
 @fixture
-def unused_fixture(): ...
+def tmp_path(): ...
+
+@fixture
+def tmp_path_factory(): ...
 "#,
             );
         for (path, source) in &sources {
