@@ -2,16 +2,15 @@
  * Editor for the Python source code.
  */
 
-import MonacoEditor, { Monaco, OnMount } from "@monaco-editor/react";
+import MonacoEditor from "@monaco-editor/react";
 import {
   editor,
-  IDisposable,
   languages,
   MarkerSeverity,
   MarkerTag,
   Range,
 } from "monaco-editor";
-import { useCallback, useEffect, useRef } from "react";
+import { useEffect, useRef } from "react";
 import type { Diagnostic, DiagnosticLocation, DiagnosticTag } from "ruff_wasm";
 import { secondaryAnnotationsWithMessages, Theme } from "shared";
 import CodeActionProvider = languages.CodeActionProvider;
@@ -23,12 +22,6 @@ const markerTagByDiagnosticTag = {
   unnecessary: MarkerTag.Unnecessary,
   deprecated: MarkerTag.Deprecated,
 } satisfies Record<DiagnosticTag, MarkerTag>;
-
-type MonacoEditorState = {
-  monaco: Monaco;
-  codeActionProvider: RuffCodeActionProvider;
-  disposeCodeActionProvider: IDisposable;
-};
 
 export default function SourceEditor({
   visible,
@@ -45,62 +38,33 @@ export default function SourceEditor({
   onChange(pythonSource: string): void;
   onMount(editor: IStandaloneCodeEditor): void;
 }) {
-  const monacoRef = useRef<MonacoEditorState | null>(null);
-
-  // Update the diagnostics in the editor.
+  // Monaco keeps the initial onMount callback, but diagnostics can arrive before it runs.
+  const latestDiagnostics = useRef(diagnostics);
+  const editorRef = useRef<{
+    model: editor.ITextModel;
+    provider: RuffCodeActionProvider;
+  } | null>(null);
   useEffect(() => {
-    const editorState = monacoRef.current;
-
-    if (editorState == null) {
-      return;
-    }
-
-    editorState.codeActionProvider.diagnostics = diagnostics;
-
-    updateMarkers(editorState.monaco, diagnostics);
+    latestDiagnostics.current = diagnostics;
+    if (!editorRef.current) return;
+    const { model, provider } = editorRef.current;
+    provider.diagnostics = diagnostics;
+    updateMarkers(model, diagnostics);
   }, [diagnostics]);
 
-  // Dispose the code action provider on unmount.
-  useEffect(() => {
-    const disposeActionProvider = monacoRef.current?.disposeCodeActionProvider;
-    if (disposeActionProvider == null) {
-      return;
-    }
-
-    return () => {
-      disposeActionProvider.dispose();
-    };
-  }, []);
-
-  const handleChange = useCallback(
-    (value: string | undefined) => {
-      onChange(value ?? "");
-    },
-    [onChange],
-  );
-
-  const handleMount: OnMount = useCallback(
-    (editor, instance) => {
-      const ruffActionsProvider = new RuffCodeActionProvider(diagnostics);
-      const disposeCodeActionProvider =
-        instance.languages.registerCodeActionProvider(
-          "python",
-          ruffActionsProvider,
-        );
-
-      updateMarkers(instance, diagnostics);
-
-      monacoRef.current = {
-        monaco: instance,
-        codeActionProvider: ruffActionsProvider,
-        disposeCodeActionProvider,
-      };
-
-      onMount(editor);
-    },
-
-    [diagnostics, onMount],
-  );
+  function handleMount(editor: IStandaloneCodeEditor) {
+    const model = editor.getModel();
+    if (!model) return;
+    const provider = new RuffCodeActionProvider(latestDiagnostics.current);
+    const registration = languages.registerCodeActionProvider(
+      "python",
+      provider,
+    );
+    model.onWillDispose(() => registration.dispose());
+    editorRef.current = { model, provider };
+    updateMarkers(model, provider.diagnostics);
+    onMount(editor);
+  }
 
   return (
     <MonacoEditor
@@ -118,8 +82,8 @@ export default function SourceEditor({
       language={"python"}
       wrapperProps={visible ? {} : { style: { display: "none" } }}
       theme={theme === "light" ? "Ayu-Light" : "Ayu-Dark"}
-      value={source}
-      onChange={handleChange}
+      defaultValue={source}
+      onChange={(value) => onChange(value ?? "")}
     />
   );
 }
@@ -179,14 +143,10 @@ class RuffCodeActionProvider implements CodeActionProvider {
   }
 }
 
-function updateMarkers(monaco: Monaco, diagnostics: Array<Diagnostic>) {
-  const editor = monaco.editor;
-  const model = editor?.getModels()[0];
-
-  if (!model) {
-    return;
-  }
-
+function updateMarkers(
+  model: editor.ITextModel,
+  diagnostics: Array<Diagnostic>,
+) {
   editor.setModelMarkers(
     model,
     "owner",
