@@ -1,5 +1,11 @@
 import { type Remote, wrap } from "comlink";
-import { editor, MarkerSeverity, Range } from "monaco-editor";
+import {
+  type CancellationToken,
+  editor,
+  languages,
+  MarkerSeverity,
+  Range,
+} from "monaco-editor";
 import { useEffect, useState } from "react";
 import type { Span } from "toml_wasm";
 import type { JSONSchema } from "vscode-json-languageservice";
@@ -78,6 +84,49 @@ export function useTomlEditor(
     const isCurrent = (version: number) =>
       !disposed && !model.isDisposed() && model.getVersionId() === version;
 
+    async function request<T>(
+      current: editor.ITextModel,
+      token: CancellationToken,
+      query: (worker: Remote<TomlWorker>) => Promise<T>,
+    ) {
+      if (current !== model) return;
+      const version = current.getVersionId();
+      const cancelled = () =>
+        token.isCancellationRequested || !isCurrent(version);
+      // Validation reports startup errors. Retry on the next request.
+      const service = await getWorker().catch(() => null);
+      if (!service || cancelled()) return;
+      const response = await query(service);
+      if (!cancelled()) return response;
+    }
+
+    const completions = languages.registerCompletionItemProvider("toml", {
+      triggerCharacters: ["[", ".", "=", '"', "'", " "],
+      async provideCompletionItems(current, position, _context, token) {
+        const result = await request(current, token, (service) =>
+          service.complete(current.getValue(), current.getOffsetAt(position)),
+        );
+        if (!result) return;
+
+        const range = toRange(model, result.range);
+        const kind = result.isValue
+          ? languages.CompletionItemKind.Value
+          : languages.CompletionItemKind.Property;
+        return {
+          suggestions: result.items.map(({ deprecated, ...item }) => ({
+            ...item,
+            tags: deprecated
+              ? [languages.CompletionItemTag.Deprecated]
+              : undefined,
+            sortText: deprecated ? `~${item.label}` : item.label,
+            filterText: item.insertText,
+            range,
+            kind,
+          })),
+        };
+      },
+    });
+
     const validate = async () => {
       const version = model.getVersionId();
       try {
@@ -103,6 +152,7 @@ export function useTomlEditor(
     return () => {
       disposed = true;
       stopValidation();
+      completions.dispose();
       if (!model.isDisposed()) editor.setModelMarkers(model, "toml", []);
     };
   }, [model, checkSettings]);
