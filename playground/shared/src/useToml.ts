@@ -43,8 +43,8 @@ async function getWorker() {
   return worker;
 }
 
-export async function parseToml(text: string) {
-  return (await getWorker()).parseSettings(text);
+export async function parseToml(text: string, tool?: string) {
+  return (await getWorker()).parseSettings(text, tool);
 }
 
 export async function stringifyToml(settings: unknown) {

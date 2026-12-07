@@ -10,11 +10,29 @@ import { DiagnosticSeverity } from "vscode-languageserver-types";
 
 export { stringify } from "toml_wasm";
 
-export function parseSettings(text: string) {
-  const { json, errors } = load(text);
+export function parseSettings(text: string, tool?: string) {
+  const { json, errors, unsupported } = load(text);
   // A partial document is useful for editing, but must never be applied as settings.
   if (errors.length) throw new Error(errors[0].message);
-  return JSON.parse(json);
+  const root = JSON.parse(json);
+  const settings = tool ? root.tool?.[tool] : root;
+  // Other tools in a pasted pyproject.toml may use dates or non-finite numbers.
+  // TOML has no null, so every null in a valid document is an unsupported value.
+  if (unsupported.length && settings !== undefined && containsNull(settings)) {
+    throw new Error(
+      tool
+        ? `Unsupported TOML value in [tool.${tool}]`
+        : unsupported[0].message,
+    );
+  }
+  return settings;
+}
+
+function containsNull(value: unknown): boolean {
+  return (
+    value == null ||
+    (typeof value === "object" && Object.values(value).some(containsNull))
+  );
 }
 
 const service = getLanguageService({});
@@ -108,9 +126,11 @@ export async function hover(text: string, offset: number) {
 export async function validate(text: string) {
   const {
     spans,
-    errors,
+    errors: syntaxErrors,
+    unsupported,
     document: { doc, ast },
   } = load(text);
+  const errors = [...syntaxErrors, ...unsupported];
   const problems = errors.map(({ message, range }) => {
     // A missing value has an empty span after the '='. Underline the
     // preceding token instead of the first word on the following line.

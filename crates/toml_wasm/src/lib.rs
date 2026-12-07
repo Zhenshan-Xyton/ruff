@@ -28,6 +28,7 @@ export interface ParsedToml {
     json: string;
     spans: [number, Span][];
     errors: Problem[];
+    unsupported: Problem[];
 }
 
 export interface CompletionContext {
@@ -79,6 +80,8 @@ struct Document {
     /// Each JSON token's start and its original TOML span, in JSON order.
     spans: Vec<(usize, Range<usize>)>,
     errors: Vec<Problem>,
+    /// Valid TOML values that can't be represented in JSON settings.
+    unsupported: Vec<Problem>,
 }
 
 #[derive(Serialize)]
@@ -111,7 +114,7 @@ impl Document {
                 *offset = json_offsets.get(*offset);
                 *span = toml_offsets.range(span.clone());
             }
-            for error in &mut doc.errors {
+            for error in doc.errors.iter_mut().chain(&mut doc.unsupported) {
                 error.range = toml_offsets.range(error.range.clone());
             }
         }
@@ -171,7 +174,7 @@ impl Document {
     // silently pass validation for every optional setting in the schema.
     fn unsupported(&mut self, range: Range<usize>, message: &str) {
         self.json.push_str("null");
-        self.errors.push(Problem {
+        self.unsupported.push(Problem {
             range,
             message: message.to_owned(),
         });
