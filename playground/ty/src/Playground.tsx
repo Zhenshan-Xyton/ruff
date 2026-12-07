@@ -731,10 +731,11 @@ export class PlaygroundSession {
     return this.model(name)?.getValue() ?? null;
   }
 
-  syncOptions(): void {
-    const content = this.hasConfigurationFile()
+  syncOptions(
+    content = this.hasConfigurationFile()
       ? "{}"
-      : this.text(SETTINGS_FILE_NAME);
+      : this.text(SETTINGS_FILE_NAME),
+  ): void {
     updateOptions(this.workspace, content, this.setError);
   }
 
@@ -764,7 +765,7 @@ export class PlaygroundSession {
     model.onWillDispose(() => syncDisposable.dispose());
   }
 
-  private model(name: string): editor.ITextModel | null {
+  model(name: string): editor.ITextModel | null {
     return this.monaco.editor.getModel(this.monaco.Uri.file(name));
   }
 }
@@ -799,6 +800,12 @@ function restoreWorkspace(
 ) {
   const workspace = session.workspace;
 
+  // Clear any previous JSON overrides before opening a configuration file.
+  // Doing this afterwards can fail if the new file contains invalid settings.
+  if (Object.keys(state.files).some(isConfigurationFile)) {
+    void session.syncOptions("{}");
+  }
+
   // oxlint-disable-next-line prefer-const
   for (let [name, content] of Object.entries(state.files)) {
     let handle = null;
@@ -823,7 +830,7 @@ function restoreWorkspace(
     });
   }
 
-  session.syncOptions();
+  if (!session.hasConfigurationFile()) void session.syncOptions();
 
   const selected =
     state.current === "knot.json" ? SETTINGS_FILE_NAME : state.current;

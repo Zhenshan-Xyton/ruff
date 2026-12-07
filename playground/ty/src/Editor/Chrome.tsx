@@ -3,6 +3,7 @@ import {
   use,
   useCallback,
   useDeferredValue,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -12,6 +13,8 @@ import {
   ErrorMessage,
   HorizontalResizeHandle,
   Theme,
+  useTomlEditor,
+  validateOnChange,
   VerticalResizeHandle,
 } from "shared";
 import { type DiagnosticTag, FileHandle, Hint, Workspace } from "ty_wasm";
@@ -149,6 +152,35 @@ export default function Chrome({
     files.currentVendoredFile ?? null,
     files.revision,
   );
+  const tyToml = session.model("ty.toml");
+  const tomlModel =
+    selectedFileName === "ty.toml" && !files.currentVendoredFile
+      ? tyToml
+      : null;
+  const config = tyToml ?? session.model("pyproject.toml");
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const checkSettings = useCallback(() => {
+    // ty can retain its last valid settings after a failed reload.
+    if (!config) return;
+    try {
+      workspace.updateOptions({});
+      setSettingsError(null);
+    } catch (error) {
+      setSettingsError(
+        `Failed to apply ${config.uri.path}: ${formatError(error)}`,
+      );
+    }
+  }, [config, workspace]);
+  const toml = useTomlEditor(tomlModel, checkSettings);
+  useEffect(() => {
+    // The active ty.toml editor checks settings after schema validation.
+    // Other tabs still need configuration errors, even on initial restore.
+    if (config && !tomlModel) return validateOnChange(config, checkSettings);
+  }, [config, tomlModel, checkSettings]);
+  const error =
+    toml?.error ??
+    checkResult.error ??
+    (config && !toml?.markers.length ? settingsError : null);
   const currentFilePath =
     files.selected == null
       ? null
@@ -218,27 +250,29 @@ export default function Chrome({
                     onBackToUserFile={handleBackToUserFile}
                     isViewingVendoredFile={files.currentVendoredFile != null}
                   />
-                  {checkResult.error ? (
-                    <div
-                      style={{
-                        position: "fixed",
-                        left: "10%",
-                        right: "10%",
-                        bottom: "10%",
-                      }}
-                    >
-                      <ErrorMessage>{checkResult.error}</ErrorMessage>
-                    </div>
-                  ) : null}
                 </Panel>
                 <VerticalResizeHandle />
-                <Panel id="diagnostics" minSize={150} className="my-2">
-                  <Diagnostics
-                    diagnostics={checkResult.diagnostics}
-                    currentFilePath={currentFilePath}
-                    onGoTo={handleGoTo}
-                    theme={theme}
-                  />
+                <Panel
+                  id="diagnostics"
+                  minSize={150}
+                  className="flex flex-col py-2"
+                >
+                  {error && (
+                    <div className="max-h-1/2 shrink-0 overflow-auto only:max-h-full">
+                      <ErrorMessage>{error}</ErrorMessage>
+                    </div>
+                  )}
+                  {tomlModel && !toml && !error ? (
+                    <div role="status">Checking settings…</div>
+                  ) : !error || checkResult.diagnostics.length > 0 ? (
+                    <Diagnostics
+                      diagnostics={checkResult.diagnostics}
+                      tomlMarkers={toml?.markers}
+                      currentFilePath={currentFilePath}
+                      onGoTo={handleGoTo}
+                      theme={theme}
+                    />
+                  ) : null}
                 </Panel>
               </PanelGroup>
             </Panel>
