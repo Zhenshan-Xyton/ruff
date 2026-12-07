@@ -3,7 +3,14 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { initSync } from "toml_wasm";
 import schema from "../../../ty.schema.json" with { type: "json" };
-import { complete, configure, hover, validate } from "../src/toml.ts";
+import {
+  complete,
+  configure,
+  hover,
+  stringify,
+  parseSettings,
+  validate,
+} from "../src/toml.ts";
 
 // Node can't fetch a file: URL. Use the same wasm-pack output as the worker.
 initSync({
@@ -124,6 +131,7 @@ test("completion and validation support TOML 1.1 multiline inline tables", async
   const fixed = await accept(key + ' = "3.1|",\n}', '"3.14"');
   assert.equal(fixed, prefix + 'python-version = "3.14",\n}');
   assert.deepEqual(await validate(fixed), []);
+  assert.equal(parseSettings(fixed).environment["python-version"], "3.14");
 });
 
 test("unfinished keys don't hide later settings from completion", async () => {
@@ -197,4 +205,30 @@ test("TOML values with no JSON equivalent don't pass as optional settings", asyn
   assert.deepEqual(await markedText("[environment]\npython = 2025-12-31"), [
     "2025-12-31",
   ]);
+});
+
+test("legacy ZIP settings round-trip through the worker's TOML serializer", () => {
+  const settings = {
+    environment: { "python-version": "3.14" },
+    overrides: [{ include: ["*.py"], rules: { all: "ignore" } }],
+  };
+  assert.deepEqual(parseSettings(stringify(settings)), settings);
+});
+
+test("legacy JSON nulls omit unset fields but never remove list entries", () => {
+  const settings = {
+    environment: { "python-version": null, "python-platform": "linux" },
+    overrides: [{ include: ["*.py"], exclude: null }],
+  };
+  assert.deepEqual(parseSettings(stringify(settings)), {
+    environment: { "python-platform": "linux" },
+    overrides: [{ include: ["*.py"] }],
+  });
+  assert.throws(() => stringify({ src: { include: ["*.py", null] } }));
+});
+
+test("settings reject incomplete assignments and duplicate keys", () => {
+  const text = 'line-length =\n[format]\nquote-style = "single"';
+  assert.throws(() => parseSettings(text));
+  assert.throws(() => parseSettings("line-length = 88\nline-length = 79"));
 });

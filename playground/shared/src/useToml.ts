@@ -43,6 +43,14 @@ async function getWorker() {
   return worker;
 }
 
+export async function parseToml(text: string) {
+  return (await getWorker()).parseSettings(text);
+}
+
+export async function stringifyToml(settings: unknown) {
+  return (await getWorker()).stringify(settings);
+}
+
 function toRange(model: editor.ITextModel, { start, end }: Span) {
   return Range.fromPositions(
     model.getPositionAt(start),

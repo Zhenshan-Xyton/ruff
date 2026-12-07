@@ -46,6 +46,27 @@ pub fn completion_context(text: &str, offset: usize) -> Result<JsValue, JsError>
     Ok(serde_wasm_bindgen::to_value(&context)?)
 }
 
+/// Render settings as TOML for copying or downloading a configuration.
+#[wasm_bindgen]
+pub fn stringify(settings: JsValue) -> Result<String, JsError> {
+    let mut table: serde_json::Value = serde_wasm_bindgen::from_value(settings)?;
+    omit_null_fields(&mut table);
+    Ok(toml::to_string(&table)?)
+}
+
+// Legacy JSON uses null for unset options. TOML omits those fields.
+// Keep null array elements so serialization fails instead of changing the list.
+fn omit_null_fields(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => fields.retain(|_, value| {
+            omit_null_fields(value);
+            !value.is_null()
+        }),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(omit_null_fields),
+        _ => {}
+    }
+}
+
 /// Project the recoverable TOML tree onto JSON, preserving UTF-16 source spans.
 #[wasm_bindgen(unchecked_return_type = "ParsedToml")]
 pub fn parse(source: &str) -> Result<JsValue, JsError> {

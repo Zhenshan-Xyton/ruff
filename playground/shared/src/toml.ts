@@ -8,6 +8,15 @@ import {
 import { TextDocument } from "vscode-languageserver-textdocument";
 import { DiagnosticSeverity } from "vscode-languageserver-types";
 
+export { stringify } from "toml_wasm";
+
+export function parseSettings(text: string) {
+  const { json, errors } = load(text);
+  // A partial document is useful for editing, but must never be applied as settings.
+  if (errors.length) throw new Error(errors[0].message);
+  return JSON.parse(json);
+}
+
 const service = getLanguageService({});
 
 export async function configure(schema: JSONSchema) {
@@ -44,7 +53,8 @@ function jsonDocument(json: string) {
   return { doc, ast, schemaFor };
 }
 
-// Share the latest parse across validation and hovers.
+// Share the latest parse across settings updates, validation and hovers.
+// Reading settings alone doesn't require the JSON language service.
 let cached:
   | (ParsedToml & { text: string; document: ReturnType<typeof jsonDocument> })
   | undefined;

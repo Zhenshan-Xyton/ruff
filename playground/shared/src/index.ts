@@ -6,7 +6,12 @@ export * as Icons from "./Icons";
 export { type Theme, useTheme } from "./theme";
 export { HorizontalResizeHandle, VerticalResizeHandle } from "./ResizeHandle";
 export { setupMonaco } from "./setupMonaco";
-export { useTomlEditor, validateOnChange } from "./useToml";
+export {
+  parseToml,
+  stringifyToml,
+  useTomlEditor,
+  validateOnChange,
+} from "./useToml";
 export { downloadZip } from "./downloadZip";
 export {
   type DiagnosticDetail,

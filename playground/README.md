@@ -1,6 +1,6 @@
-# playground
+# Playgrounds
 
-In-browser playground for Ruff. Available [https://play.ruff.rs/](https://play.ruff.rs/).
+In-browser playgrounds for [Ruff](https://play.ruff.rs/) and [ty](https://play.ty.dev/).
 
 ## Getting started
 
@@ -8,8 +8,7 @@ Use npm 11.10.0 or newer so that the dependency cooldown in `.npmrc` is enforced
 
 Install the NPM dependencies with `npm ci --ignore-scripts`, and run the development server with
 `npm start --workspace ruff-playground` or `npm start --workspace ty-playground`.
-You may need to restart the server after making changes to Ruff or ty to re-build the WASM
-module.
+Restart the server after changing Rust code to rebuild the WASM packages.
 
 To run the datastore, which is based
 on [Workers KV](https://developers.cloudflare.com/workers/runtime-apis/kv/),
@@ -32,6 +31,25 @@ a [Cloudflare Worker](https://developers.cloudflare.com/workers/learning/how-wor
 
 The playground design is originally based on [Tailwind Play](https://play.tailwindcss.com/), with
 additional inspiration from the [Biome Playground](https://biomejs.dev/playground/).
+
+### Editing TOML settings
+
+In ty, open `ty.toml` and hover over `python-version` to see how ty chooses its target
+version. Clear the value after `python-version =` and press Ctrl+Space to see the
+supported versions.
+
+Saved playgrounds and shared links keep their original settings, including JSON. **Reset**
+replaces the workspace with the current starter files. In ty, you can also add `ty.toml`
+using **Add file**.
+
+A [worker](shared/src/toml.ts) validates the configuration against [ty’s generated
+schema](../ty.schema.json). [`toml_wasm`](../crates/toml_wasm)
+retains unfinished keys for completions and maps schema diagnostics back to TOML ranges.
+The type checker reads the original TOML. Monaco loads its JSON worker when a workspace
+contains a JSON model.
+
+Run `npm run check` from `playground/` to build the WASM packages and run the checks.
+After a build, `npm test --workspace shared` runs just the TOML editor tests.
 
 ## Known issues
 
