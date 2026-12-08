@@ -443,7 +443,6 @@ mod tests {
                 "workspace_root": "/app",
                 "environment": {
                     "root": "/env",
-                    "packages": {},
                     "python": { "version": "3.13.5" }
                 },
                 "schema": { "version": schema },

@@ -922,58 +922,63 @@ mod tests {
             # ///
             import leaf
             "#;
-        let declared = indirect.replace("['parent']", "['parent', 'leaf']");
+        let declared = indirect.replace("['parent']", "['parent', 'leaf-distribution']");
+        let removed = indirect.replace("['parent']", "[]");
         db.write_dedented(path.as_str(), indirect)?;
         let file = system_path_to_file(&db, &path)?;
 
+        let assert_missing = |db: &TestDb| {
+            let diagnostics = db.check_file(file);
+            assert_eq!(diagnostics.len(), 1);
+            assert!(
+                diagnostics[0]
+                    .id()
+                    .is_lint_named("missing-direct-dependency")
+            );
+            assert!(
+                diagnostics[0]
+                    .headline_message()
+                    .contains("direct dependency on `leaf-distribution`")
+            );
+        };
+
         let indirect_metadata = dependency_metadata(root, &path, &["parent"]);
         apply_dependency_metadata(&mut db, file, &indirect_metadata)?;
-        let diagnostics = db.check_file(file);
-        assert_eq!(diagnostics.len(), 1);
-        assert!(
-            diagnostics[0]
-                .id()
-                .is_lint_named("missing-direct-dependency")
-        );
-
-        // Before synchronization, dependency checks keep using the previous declarations.
-        db.write_dedented(path.as_str(), &declared)?;
-        assert_eq!(db.check_file(file).len(), 1);
+        assert_missing(&db);
 
         let declared_metadata = dependency_metadata(root, &path, &["parent", "leaf"]);
-        apply_dependency_metadata(&mut db, file, &declared_metadata)?;
-        assert!(db.check_file(file).is_empty());
 
-        db.write_dedented(path.as_str(), indirect)?;
-        assert!(db.check_file(file).is_empty());
-        let program = db.program_file(file).program(&db).as_id();
-
-        // Only the synchronization result changes after the preceding check. Its dependency
-        // declarations must invalidate the cached diagnostic even though `Program` is unchanged.
-        apply_dependency_metadata(&mut db, file, &indirect_metadata)?;
-        assert_eq!(db.program_file(file).program(&db).as_id(), program);
-        let diagnostics = db.check_file(file);
-        assert_eq!(diagnostics.len(), 1);
-        assert!(
-            diagnostics[0]
-                .id()
-                .is_lint_named("missing-direct-dependency")
-        );
-
-        // Removing the declaration and resolution node does not uninstall the package.
-        let mut unmanaged_metadata = indirect_metadata;
+        // `import leaf` still resolves to the installed `leaf-distribution`. Once
+        // the distribution drops out of the resolution, uv gives it a new ID.
+        let mut unmanaged_metadata = dependency_metadata(root, &path, &[]);
         unmanaged_metadata["resolution"] = json!({
             "script+test": {"kind": "script", "dependencies": []}
         });
-        apply_dependency_metadata(&mut db, file, &unmanaged_metadata)?;
-        let diagnostics = db.check_file(file);
-        assert_eq!(diagnostics.len(), 1);
-        assert!(
-            diagnostics[0]
-                .id()
-                .is_lint_named("missing-direct-dependency")
-        );
-        assert!(diagnostics[0].headline_message().contains("leaf"));
+        unmanaged_metadata["environment"]["packages"] = json!({
+            "unmanaged-id": {"name": "leaf-distribution", "editable": false}
+        });
+        unmanaged_metadata["modules"]["leaf"]["owners"] = json!([{"package_id": "unmanaged-id"}]);
+
+        for (source, metadata) in [
+            (indirect, &indirect_metadata),
+            (removed.as_str(), &unmanaged_metadata),
+        ] {
+            // Before synchronization, dependency checks keep using the previous declarations.
+            db.write_dedented(path.as_str(), &declared)?;
+            assert_missing(&db);
+            apply_dependency_metadata(&mut db, file, &declared_metadata)?;
+            assert!(db.check_file(file).is_empty());
+
+            db.write_dedented(path.as_str(), source)?;
+            assert!(db.check_file(file).is_empty());
+            let program = db.program_file(file).program(&db).as_id();
+
+            // Only the synchronization result changes after the preceding check. Its dependency
+            // declarations must invalidate the cached diagnostic even though `Program` is unchanged.
+            apply_dependency_metadata(&mut db, file, metadata)?;
+            assert_eq!(db.program_file(file).program(&db).as_id(), program);
+            assert_missing(&db);
+        }
 
         Ok(())
     }
@@ -987,7 +992,7 @@ mod tests {
                 "python": {"version": "3.13.5"},
                 "packages": {
                     "parent": {"name": "parent", "editable": false},
-                    "leaf": {"name": "leaf", "editable": false}
+                    "leaf": {"name": "leaf-distribution", "editable": false}
                 }
             },
             "script": {"path": path.as_str(), "id": "script+test"},
@@ -999,7 +1004,7 @@ mod tests {
                 "parent": {
                     "kind": "package", "name": "parent", "dependencies": [{"id": "leaf"}]
                 },
-                "leaf": {"kind": "package", "name": "leaf", "dependencies": []}
+                "leaf": {"kind": "package", "name": "leaf-distribution", "dependencies": []}
             },
             "modules": {
                 "leaf": {"owners": [{"package_id": "leaf"}]}

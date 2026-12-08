@@ -385,7 +385,7 @@ mod tests {
             "schema": {"version": "preview"},
             "workspace_root": absolute("/app"),
             "environment": {
-                "root": absolute("/app/.venv"),
+                "root": absolute("/app"),
                 "packages": {
                     "direct": {"name": "a-different-distribution-name", "editable": false},
                     "indirect": {"name": "indirect", "editable": false}
@@ -450,9 +450,6 @@ mod tests {
         system
             .memory_file_system()
             .write_file_all(absolute("/app/pyproject.toml"), "[tool.uv.workspace]")?;
-        if let Some(root) = metadata["environment"]["root"].as_str() {
-            system.memory_file_system().create_directory_all(root)?;
-        }
         let metadata = UvMetadata::from_metadata(&serde_json::to_vec(metadata)?, &system)?;
         Ok(metadata.dependency_metadata()?)
     }
