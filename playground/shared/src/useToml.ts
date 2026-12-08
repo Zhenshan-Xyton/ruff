@@ -100,6 +100,19 @@ export function useTomlEditor(
       if (!cancelled()) return response;
     }
 
+    const hover = languages.registerHoverProvider("toml", {
+      async provideHover(current, position, token) {
+        const result = await request(current, token, (service) =>
+          service.hover(current.getValue(), current.getOffsetAt(position)),
+        );
+        if (!result) return;
+        return {
+          range: toRange(current, result.range),
+          contents: [{ value: result.documentation }],
+        };
+      },
+    });
+
     const completions = languages.registerCompletionItemProvider("toml", {
       triggerCharacters: ["[", ".", "=", '"', "'", " "],
       async provideCompletionItems(current, position, _context, token) {
@@ -152,6 +165,7 @@ export function useTomlEditor(
     return () => {
       disposed = true;
       stopValidation();
+      hover.dispose();
       completions.dispose();
       if (!model.isDisposed()) editor.setModelMarkers(model, "toml", []);
     };

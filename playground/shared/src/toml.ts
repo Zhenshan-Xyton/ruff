@@ -1,7 +1,9 @@
-import init, { completionContext, parse } from "toml_wasm";
+import init, { completionContext, parse, type ParsedToml } from "toml_wasm";
 import {
+  type ASTNode,
   getLanguageService,
   type JSONSchema,
+  type MatchingSchema,
 } from "vscode-json-languageservice";
 import { TextDocument } from "vscode-languageserver-textdocument";
 import { DiagnosticSeverity } from "vscode-languageserver-types";
@@ -9,6 +11,7 @@ import { DiagnosticSeverity } from "vscode-languageserver-types";
 const service = getLanguageService({});
 
 export async function configure(schema: JSONSchema) {
+  cached = undefined;
   service.configure({
     schemas: [
       {
@@ -23,12 +26,81 @@ export async function configure(schema: JSONSchema) {
 
 function jsonDocument(json: string) {
   const doc = TextDocument.create("inmemory:///settings.json", "json", 1, json);
-  return { doc, ast: service.parseJSONDocument(doc) };
+  const ast = service.parseJSONDocument(doc);
+  let matches: PromiseLike<MatchingSchema[]> | undefined;
+  async function schemaFor(
+    node: ASTNode | undefined,
+    field: "properties" | "description",
+  ) {
+    matches ??= service.getMatchingSchemas(doc, ast);
+    // For an invalid value the service can return every branch of a oneOf.
+    return (await matches).find(
+      (m) =>
+        m.node === node &&
+        m.schema[field] &&
+        (m.schema.const === undefined || m.schema.const === node.value),
+    )?.schema;
+  }
+  return { doc, ast, schemaFor };
+}
+
+// Share the latest parse across validation and hovers.
+let cached:
+  | (ParsedToml & { text: string; document: ReturnType<typeof jsonDocument> })
+  | undefined;
+
+function load(text: string) {
+  if (cached?.text !== text) {
+    const parsed = parse(text);
+    let document: ReturnType<typeof jsonDocument> | undefined;
+    cached = {
+      text,
+      ...parsed,
+      get document() {
+        return (document ??= jsonDocument(parsed.json));
+      },
+    };
+  }
+  return cached;
+}
+
+export async function hover(text: string, offset: number) {
+  const parsed = load(text);
+  // Container spans can cover comments and whitespace between entries.
+  const target = parsed.spans.find(
+    ([i, { start, end }]) =>
+      start <= offset &&
+      offset < end &&
+      parsed.json[i] !== "{" &&
+      parsed.json[i] !== "[",
+  );
+  if (!target) return null;
+  const [index, range] = target;
+  const { ast, schemaFor } = parsed.document;
+  let node = ast.getNodeFromOffset(index);
+  // On a key, prefer the setting's description over the selected enum value.
+  if (node?.parent?.type === "property" && node.parent.keyNode === node) {
+    const table = await schemaFor(node.parent.parent, "properties");
+    const setting = table?.properties?.[node.value];
+    if (typeof setting === "object" && setting.description) {
+      return { range, documentation: setting.description };
+    }
+    node = node.parent.valueNode;
+  }
+  const schema = await schemaFor(node, "description");
+  if (!schema) return null;
+  const documentation = [schema.title, schema.description]
+    .filter(Boolean)
+    .join("\n\n");
+  return { range, documentation };
 }
 
 export async function validate(text: string) {
-  const { json, spans, errors } = parse(text);
-  const { doc, ast } = jsonDocument(json);
+  const {
+    spans,
+    errors,
+    document: { doc, ast },
+  } = load(text);
   const problems = errors.map(({ message, range }) => {
     // A missing value has an empty span after the '='. Underline the
     // preceding token instead of the first word on the following line.
@@ -83,7 +155,7 @@ export async function complete(text: string, offset: number) {
   if (!context) return null;
 
   const { jsonPrefix, kind, suffix, range: token, existing } = context;
-  const { doc, ast } = jsonDocument(jsonPrefix);
+  const { doc, ast, schemaFor } = jsonDocument(jsonPrefix);
   const range = { start: Math.min(offset, token.start), end: token.end };
   const gap = text.slice(range.start, token.start);
   const first = text[token.start];
@@ -124,12 +196,9 @@ export async function complete(text: string, offset: number) {
     }
   } else {
     const node = ast.getNodeFromOffset(jsonPrefix.length, true);
-    const matches = await service.getMatchingSchemas(doc, ast);
-    const properties = matches.find(
-      (m) => m.node === node && m.schema.properties,
-    )?.schema.properties;
+    const options = (await schemaFor(node, "properties"))?.properties;
     const configured = new Set(existing);
-    for (const [label, schema] of Object.entries(properties ?? {})) {
+    for (const [label, schema] of Object.entries(options ?? {})) {
       if (kind !== "arrayTable" && configured.has(label)) continue;
       if (kind !== "key" && !isTable(schema, kind === "arrayTable")) continue;
       const property = typeof schema === "object" ? schema : undefined;

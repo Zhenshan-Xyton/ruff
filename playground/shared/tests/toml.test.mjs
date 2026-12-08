@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { initSync } from "toml_wasm";
 import schema from "../../../ty.schema.json" with { type: "json" };
-import { complete, configure, validate } from "../src/toml.ts";
+import { complete, configure, hover, validate } from "../src/toml.ts";
 
 // Node can't fetch a file: URL. Use the same wasm-pack output as the worker.
 initSync({
@@ -60,6 +60,44 @@ test("completion edits only the relevant TOML token", async () => {
 
   const boolean = "[analysis]\nstrict-equality-semantics = ";
   assert.equal(await accept(boolean + "f|", "false"), boolean + "false");
+});
+
+test("hover describes the rule on the key and the severity on the value", async () => {
+  const text =
+    '# 🐍\r\n[[overrides]]\r\n[overrides.rules]\r\n"invalid-argument-type" = "warn"';
+  const key = await hover(text, text.indexOf("argument"));
+  assert.equal(
+    text.slice(key.range.start, key.range.end),
+    '"invalid-argument-type"',
+  );
+  assert.equal(
+    key.documentation,
+    schema.definitions.Rules.properties["invalid-argument-type"].description,
+  );
+
+  const value = await hover(text, text.indexOf("warn"));
+  assert.equal(text.slice(value.range.start, value.range.end), '"warn"');
+  assert.match(value.documentation, /warning severity/);
+});
+
+test("hover on an invalid version doesn't describe the first valid version", async () => {
+  const text = 'environment.python-version = "3.99"';
+  const result = await hover(text, text.indexOf("3.99"));
+  assert.equal(
+    result.documentation,
+    schema.definitions.SupportedPythonVersion.description,
+  );
+});
+
+test("hover skips whitespace and comments inside a table", async () => {
+  const text = 'environment = {\n  # target\n  python-version = "3.14",\n}';
+  assert.equal(await hover(text, text.indexOf("target")), null);
+  assert.equal(await hover(text, text.indexOf(" = ")), null);
+  assert.equal(
+    (await hover(text, text.indexOf("python-version"))).documentation,
+    schema.definitions.EnvironmentOptions.properties["python-version"]
+      .description,
+  );
 });
 
 test("keys can be dotted, quoted or inside an inline table", async () => {
