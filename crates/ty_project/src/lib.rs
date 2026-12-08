@@ -402,14 +402,33 @@ impl Project {
     }
 
     /// Rediscovers this project from `path` and applies its metadata and settings.
-    /// If discovery fails, the project is left unchanged.
+    /// If discovery fails, retain the last working settings for analysis.
     fn rediscover(
         self,
         db: &mut dyn Db,
         path: &SystemPath,
         workspace: uv::UvWorkspace,
     ) -> Result<ProjectReloadResult, ProjectMetadataError> {
-        let mut metadata = self.metadata(db).rediscover(db.system(), path, workspace)?;
+        let mut metadata = self
+            .metadata(db)
+            .rediscover(db.system(), path, workspace)
+            .inspect_err(|error| {
+                // The previous settings still apply, but their diagnostics refer to the old text.
+                let path = match error {
+                    ProjectMetadataError::InvalidPyProject { path, .. }
+                    | ProjectMetadataError::InvalidTyToml { path, .. }
+                    | ProjectMetadataError::InvalidRequiresPythonConstraint { path, .. }
+                    | ProjectMetadataError::ConfigurationFileError { path, .. } => path,
+                    ProjectMetadataError::NotADirectory(_) => return,
+                };
+                let diagnostics = self
+                    .settings_diagnostics(db)
+                    .iter()
+                    .filter(|diagnostic| diagnostic.source_path(db) != Some(path.as_path()))
+                    .cloned()
+                    .collect();
+                self.update_settings_diagnostics(db, diagnostics);
+            })?;
         if let Err(error) = metadata.apply_configuration_files(db.system()) {
             let error = anyhow::Error::new(error);
             tracing::error!(
@@ -503,10 +522,7 @@ impl Project {
         }
     }
 
-    /// Replace stored settings diagnostics after recomputing program settings.
-    ///
-    /// This is used when a change affects [`ty_python_core::program::ProgramSettings`] without
-    /// reloading the full project.
+    /// Replace stored settings diagnostics without reloading the full project.
     fn update_settings_diagnostics(
         self,
         db: &mut dyn Db,

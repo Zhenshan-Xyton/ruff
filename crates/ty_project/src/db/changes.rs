@@ -87,6 +87,14 @@ impl ChangedFiles {
 }
 
 impl ProjectDatabase {
+    /// Returns whether this file can affect the project's settings diagnostics.
+    pub fn is_settings_file(&self, path: &SystemPath) -> bool {
+        let project = self.project();
+        project.settings(self).baseline() == Some(path)
+            || ConfigurationPaths::from_metadata(project.metadata(self))
+                .is_configuration(path, project.root(self))
+    }
+
     /// Applies file changes to the database.
     ///
     /// Any required uv synchronization is returned in [`ChangeResult`] for the caller to schedule.
