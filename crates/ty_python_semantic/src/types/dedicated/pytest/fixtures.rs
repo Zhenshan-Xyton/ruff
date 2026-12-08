@@ -42,6 +42,7 @@
 //!   available by that definition, including those reached through imports. Each exposure records the
 //!   fixture's public name, canonical declaration, and local and source bindings.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use itertools::Either;
@@ -50,6 +51,7 @@ use ruff_db::files::system_path_to_file;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_python_ast::{self as ast, name::Name};
+use ruff_python_stdlib::identifiers::is_mangled_private;
 use ruff_text_size::TextRange;
 use rustc_hash::FxHashSet;
 use ty_module_resolver::{
@@ -69,7 +71,6 @@ use crate::lexical_name_path::lexical_name_path_for_definition;
 use crate::place::definitions::{DefinitionResolution, definitions_for_module_global};
 use crate::types::function::{FunctionType, KnownFunction};
 use crate::types::infer::{function_known_decorators, infer_definition_types, original_class_type};
-use crate::types::signatures::Parameter as SignatureParameter;
 use crate::types::{
     ClassBase, ClassLiteral, KnownClass, ProgramEnvironment, Type, definition_expression_type,
     extract_fixed_length_iterable_element_types, may_exist_at_runtime,
@@ -323,7 +324,8 @@ pub fn fixture_exposures_for_definition<'db>(
     };
     let name = place_table(db, definition.scope(db)).symbol(symbol).name();
 
-    exposures_contributed_by_definition(db, definition, name)
+    let name = runtime_name(db, definition.scope(db), name);
+    exposures_contributed_by_definition(db, definition, &name)
 }
 
 /// Returns the plugins registered through `pytest_plugins` by `request_file` and its conftest
@@ -764,76 +766,36 @@ impl<'db, 'ast> FixtureRequestContext<'db, 'ast> {
         db: &'db dyn Db,
         definition: Definition<'db>,
     ) -> Option<FixtureRequest<'db>> {
-        let signature_parameters = self
-            .function_type
-            .last_definition_signature(db)
-            .parameters();
-        let parameter = signature_parameters
+        let signature = self.function_type.last_definition_signature(db);
+        let has_slash = !self.function.parameters.posonlyargs.is_empty();
+        let has_receiver = !has_slash && self.function_type.has_implicit_receiver(db);
+
+        // Pytest inspects fixture methods after binding the receiver. For test methods,
+        // it removes the receiver after filtering out parameters with defaults.
+        // https://github.com/pytest-dev/pytest/blob/9.2.0/src/_pytest/compat.py#L145-L174
+        let parameter = signature
+            .parameters()
             .iter()
+            .skip(usize::from(has_receiver && self.is_fixture_dependency))
+            .filter(|parameter| {
+                // PEP 484 treats leading `__name` parameters as positional-only, but
+                // Python accepts them by keyword unless the signature includes a `/`.
+                parameter.keyword_name().is_some() || (!has_slash && parameter.is_positional_only())
+            })
+            .filter(|parameter| !parameter.has_default())
+            .skip(usize::from(has_receiver && !self.is_fixture_dependency) + self.mock_patch_count)
             .find(|parameter| parameter.definition() == Some(definition))?;
-        let parameter_name = parameter.keyword_name()?;
 
-        // Match pytest's logic for only injecting fixtures for required
-        // parameters and by keyword:
-        // https://docs.pytest.org/en/9.0.x/how-to/fixtures.html#requesting-fixtures
-        // https://github.com/pytest-dev/pytest/blob/9.0.1/src/_pytest/compat.py#L145-L153
-        if parameter.has_default() {
-            return None;
-        }
-
-        if self.function_type.has_implicit_receiver(db)
-            && signature_parameters
-                .get_positional(0)
-                .is_some_and(|parameter| parameter.definition() == Some(definition))
-        {
-            return None;
-        }
-
-        if self.is_mock_patch_parameter(db, definition) {
-            return None;
-        }
-
-        if !self.is_fixture_dependency && self.directly_parametrized(db, parameter_name.as_str()) {
+        let name = runtime_name(db, self.function_definition.scope(db), parameter.name()?);
+        if !self.is_fixture_dependency && self.directly_parametrized(db, name.as_str()) {
             return None;
         }
 
         Some(FixtureRequest {
             parameter_definition: definition,
             function_definition: self.function_definition,
-            name: parameter_name.clone(),
+            name: name.into_owned(),
         })
-    }
-
-    /// Returns whether `parameter` is supplied by `unittest.mock.patch`.
-    fn is_mock_patch_parameter(
-        &self,
-        db: &'db dyn Db,
-        parameter_definition: Definition<'db>,
-    ) -> bool {
-        if self.mock_patch_count == 0 {
-            return false;
-        }
-
-        let signature = self.function_type.last_definition_signature(db);
-        let parameters = signature.parameters();
-        let is_source_keyword_parameter = |parameter: &SignatureParameter<'db>| {
-            parameter.keyword_name().is_some()
-                // ty applies PEP 484's legacy positional-only convention to leading `__name`
-                // parameters, but Python and pytest still inspect them as positional-or-keyword.
-                || (self.function.parameters.posonlyargs.is_empty()
-                    && parameter.is_positional_only())
-        };
-        let skips_receiver = self.function_type.has_implicit_receiver(db)
-            && parameters
-                .get_positional(0)
-                .is_some_and(is_source_keyword_parameter);
-
-        parameters
-            .iter()
-            .filter(|parameter| is_source_keyword_parameter(parameter) && !parameter.has_default())
-            .skip(usize::from(skips_receiver))
-            .take(self.mock_patch_count)
-            .any(|candidate| candidate.definition() == Some(parameter_definition))
     }
 
     /// Returns whether static parametrization on the function or an enclosing class prevents this
@@ -911,6 +873,19 @@ fn fixture_request_for_parameter<'db>(
     let context = FixtureRequestContext::new(db, function_ref, class_scope, &module, index)?;
 
     context.fixture_request_for_parameter(db, definition)
+}
+
+/// Python mangles private identifiers in method parameters and class attributes.
+/// Explicit fixture names in `@pytest.fixture(name=...)` are strings and keep their spelling.
+fn runtime_name<'a, 'db>(db: &'db dyn Db, scope: ScopeId<'db>, name: &'a Name) -> Cow<'a, Name> {
+    if is_mangled_private(name) && scope.node(db).scope_kind() == ScopeKind::Class {
+        let module = parsed_module(db, scope.python_file(db)).load(db);
+        let class_name = scope.name(db, &module).trim_start_matches('_');
+        if !class_name.is_empty() {
+            return Cow::Owned(Name::new(format!("_{class_name}{name}")));
+        }
+    }
+    Cow::Borrowed(name)
 }
 
 /// Returns the number of parameters supplied by `unittest.mock.patch`.
@@ -1149,13 +1124,15 @@ fn fixture_name_candidates<'db>(
     let is_class_scope = scope.node(db).scope_kind() == ScopeKind::Class;
     let table = place_table(db, scope);
     let mut name_candidates = Vec::new();
+    let mut private_names = FxIndexMap::default();
 
     for (symbol_id, bindings) in use_def_map(db, scope).all_end_of_scope_symbol_bindings() {
         let symbol = table.symbol(symbol_id);
-        let name = symbol.name();
+        let name = runtime_name(db, scope, symbol.name());
+        let order = bindings.as_single().map(|binding| binding.binding_order);
         let resolution = DefinitionResolution::from_bindings(db, bindings);
         let exposures =
-            fixture_exposures_from_symbol_definitions(db, name, resolution.definitions());
+            fixture_exposures_from_symbol_definitions(db, &name, resolution.definitions());
 
         // Reject names that neither expose a fixture nor bind a runtime class attribute that
         // can shadow an inherited fixture.
@@ -1166,12 +1143,35 @@ fn fixture_name_candidates<'db>(
         {
             continue;
         }
+
+        // Python stores `__x` and `_C__x` in the same attribute. A later unconditional
+        // binding wins. Keep both possibilities when the assignments are conditional.
+        if is_class_scope && name.starts_with('_') && name.contains("__") && !name.ends_with("__") {
+            let (previous, candidates) = private_names
+                .entry(name.into_owned())
+                .or_insert_with(|| (order, Vec::new()));
+            if let (Some(previous), Some(current)) = (*previous, order) {
+                if current < previous {
+                    continue;
+                }
+                candidates.clear();
+            }
+            candidates.extend(exposures);
+            continue;
+        }
+
         name_candidates.push(FixtureNameCandidate {
-            name: name.clone(),
+            name: name.into_owned(),
             exposures: exposures.into_boxed_slice(),
         });
     }
 
+    name_candidates.extend(private_names.into_iter().map(|(name, (_, exposures))| {
+        FixtureNameCandidate {
+            name,
+            exposures: exposures.into_boxed_slice(),
+        }
+    }));
     name_candidates.into_boxed_slice()
 }
 
@@ -1439,7 +1439,7 @@ fn exposures_contributed_by_definition<'db>(
                 db,
                 definition,
                 import.import(&parsed),
-                import.alias(&parsed).name.id(),
+                &runtime_name(db, definition.scope(db), import.alias(&parsed).name.id()),
                 symbol_name,
             )
         }
@@ -1555,6 +1555,7 @@ fn fixture_exposures_for_name_in_scope<'db>(
         db,
         use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
     );
+    let name = runtime_name(db, scope, &name);
     fixture_exposures_from_symbol_definitions(db, &name, resolution.definitions())
         .into_boxed_slice()
 }
@@ -2295,14 +2296,34 @@ import pytest
 @pytest.fixture
 def value(): ...
 
+@pytest.fixture
+def __token(): ...
+
+def test_module(__token): ...
+
 def helper(value): ...
 
 def test_defaults(positional_only, /, value=None, *args, **kwargs): ...
+
+class TestExample:
+    @pytest.fixture
+    def resource(self=None, *, value): ...
+
+    def test_use(self=None, *, value): ...
 
 class Example:
     def test_method(value): ...
 "#,
         );
+
+        test.function("test_module")
+            .assert_fixture("__token", "/src/test_example.py", "__token");
+        test.function("TestExample.resource").assert_fixture(
+            "value",
+            "/src/test_example.py",
+            "value",
+        );
+        assert_snapshot!(test.function("TestExample.test_use").fixture_resolution("value"), @"No fixture resolved for parameter `value`");
 
         let helper = test.function("helper");
         let test_defaults = test.function("test_defaults");
@@ -2451,6 +2472,46 @@ class TestOuter:
         9 |     def outer(self): ...
           |         -----
         ");
+    }
+
+    #[test]
+    fn resolves_private_fixture_names_in_class_scope() {
+        let path = "/src/test_example.py";
+        let mut test = PytestTestCase::new(
+            path,
+            r#"
+            import pytest
+
+            class TestAccess:
+                from plugin import __token
+
+                @pytest.fixture
+                def __hidden(self): ...
+                _TestAccess__hidden = None
+
+                @pytest.fixture
+                def __value(self): ...
+
+                if flag:
+                    _TestAccess__value = None
+
+                def test_use(self, __token, __hidden, __value): ...
+            "#,
+        );
+        test.write_file(
+            "/src/plugin.py",
+            r#"
+            import pytest
+
+            @pytest.fixture
+            def _TestAccess__token(self): ...
+            "#,
+        );
+
+        let test_use = test.function("TestAccess.test_use");
+        test_use.assert_fixture("__token", "/src/plugin.py", "_TestAccess__token");
+        test_use.assert_fixture("__value", path, "TestAccess.__value");
+        assert_snapshot!(test_use.fixture_resolution("__hidden"), @"No fixture resolved for parameter `__hidden`");
     }
 
     #[test]

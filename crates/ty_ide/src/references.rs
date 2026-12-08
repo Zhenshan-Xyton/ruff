@@ -183,13 +183,24 @@ fn references_for_search(
                 .filter(|other| *other != source_file)
                 .collect()
         };
+        let private_matchers: Vec<_> = search
+            .fixture_resolution
+            .iter()
+            .flat_map(|resolution| &resolution.private_names)
+            .filter(|name| name.as_str() != search.target_text)
+            .map(|name| NameMatcher::new(name))
+            .collect();
         let minimum_job_len = minimum_parallel_job_len(files.len(), MAX_MIN_FILES_PER_PARALLEL_JOB);
         let other_references = files
             .into_par_iter()
             .with_min_len(minimum_job_len)
             .map_with_db(db, |db, other_file| {
                 let source = ruff_db::source::source_text(db, other_file);
-                if !search.matcher.may_match(&source) {
+                if !search.matcher.may_match(&source)
+                    && !private_matchers
+                        .iter()
+                        .any(|matcher| matcher.may_match(&source))
+                {
                     return Vec::new();
                 }
 
@@ -434,7 +445,6 @@ impl<'db> FixtureReferenceTarget<'db> {
             resolution.extend(fixture_reference_resolution_for_definition(
                 model.db(),
                 definition,
-                name,
             ));
         }
 
@@ -464,11 +474,23 @@ struct LocalReferenceSearch<'db> {
     fixture_resolution: Option<FixtureReferenceResolution<'db>>,
 }
 
+impl LocalReferenceSearch<'_> {
+    fn matches_identifier(&self, name: &str) -> bool {
+        name == self.target_text
+            || self
+                .fixture_resolution
+                .as_ref()
+                .is_some_and(|resolution| resolution.private_names.contains(name))
+    }
+}
+
 /// The name sources used to match fixture references and the files visited to find them.
 #[derive(Default)]
 struct FixtureReferenceResolution<'db> {
     /// Name sources at the roots of import chains that preserve the fixture and its exposed name.
     roots: FxHashSet<FixtureNameSource<'db>>,
+    /// Possible source spellings of a name mangled by Python in a class body.
+    private_names: FxHashSet<Name>,
     /// Includes intermediate imports, which may be outside the project's files.
     files: FxHashSet<File>,
 }
@@ -477,13 +499,13 @@ impl FixtureReferenceResolution<'_> {
     fn extend(&mut self, other: Self) {
         self.roots.extend(other.roots);
         self.files.extend(other.files);
+        self.private_names.extend(other.private_names);
     }
 }
 
 fn fixture_reference_resolution_for_definition<'db>(
     db: &'db dyn SemanticDb,
     definition: Definition<'db>,
-    name: &str,
 ) -> FixtureReferenceResolution<'db> {
     let mut resolution = FixtureReferenceResolution::default();
 
@@ -493,13 +515,10 @@ fn fixture_reference_resolution_for_definition<'db>(
 
     match definition.kind(db) {
         DefinitionKind::Parameter(_) => {
-            // Fixture requests can use either a binding name or an explicit decorator name.
+            // Lookup already matched the runtime name, which can differ from the
+            // source spelling of a private parameter in a class.
             for binding in fixture_bindings_for_parameter(db, definition) {
-                binding
-                    .exposures()
-                    .iter()
-                    .filter(|exposure| exposure.name() == name)
-                    .for_each(&mut collect);
+                binding.exposures().iter().for_each(&mut collect);
             }
         }
         // Avoid fixture lookup for unrelated source bindings, but allow stubs to describe fixtures
@@ -527,8 +546,7 @@ fn fixture_reference_resolution_for_definition<'db>(
             fixture_exposures_for_definition(db, definition)
                 .iter()
                 .filter(|exposure| {
-                    exposure.name() == name
-                        && matches!(exposure.name_source(db), FixtureNameSource::Binding(_))
+                    matches!(exposure.name_source(db), FixtureNameSource::Binding(_))
                 })
                 .for_each(collect);
         }
@@ -550,6 +568,21 @@ fn collect_fixture_reference_roots<'db>(
     if !path.insert(exposure.clone()) {
         return false;
     }
+
+    // A fixture named `_TestAccess__token` can be requested as `__token`.
+    // A class name can itself contain underscores. Check the roots before
+    // accepting a match for any of the possible spellings.
+    let name = exposure.name();
+    if name.starts_with('_') && !name.starts_with("__") && name.contains("__") {
+        resolution.private_names.insert(name.clone());
+        for (offset, _) in name.match_indices('_') {
+            let suffix = &name[offset..];
+            if suffix.starts_with("__") {
+                resolution.private_names.insert(Name::new(suffix));
+            }
+        }
+    }
+
     // Intermediate imports must be searched too, including files outside the project.
     resolution.files.insert(exposure.local_binding().file(db));
 
@@ -607,7 +640,7 @@ impl<'a> SourceOrderVisitor<'a> for LocalReferencesFinder<'a> {
         match node {
             AnyNodeRef::ExprName(name_expr) => {
                 // If the name doesn't match our target text, this isn't a match
-                if name_expr.id.as_str() != self.search.target_text {
+                if !self.search.matches_identifier(name_expr.id.as_str()) {
                     return TraversalSignal::Traverse;
                 }
 
@@ -704,7 +737,7 @@ impl<'a> SourceOrderVisitor<'a> for LocalReferencesFinder<'a> {
                 }
                 // Only check the original name if it matches our target text
                 // This is for cases where we're renaming the imported symbol name itself
-                if alias.name.id == self.search.target_text {
+                if self.search.matches_identifier(&alias.name.id) {
                     self.check_declaration_identifier(&alias.name);
                 }
             }
@@ -760,7 +793,7 @@ impl<'a> LocalReferencesFinder<'a> {
 
     fn check_identifier(&mut self, identifier: &ast::Identifier, kind: OccurrenceKind) {
         // Quick text-based check first
-        if identifier.id != self.search.target_text {
+        if !self.search.matches_identifier(&identifier.id) {
             return;
         }
 
@@ -801,6 +834,8 @@ impl<'a> LocalReferencesFinder<'a> {
         // A search starting from an explicit fixture-name literal has no Python definitions.
         let ordinary_match = !fixture_match
             && self.search.target_definitions.iter().next().is_some()
+            && (self.search.fixture_resolution.is_none()
+                || goto_target.to_string().as_deref() == Some(self.search.target_text))
             && goto_target
                 .definitions(self.model, self.search.import_alias_resolution)
                 .and_then(|definitions| definitions.goto_declaration(self.model, &goto_target))
@@ -850,11 +885,8 @@ impl<'a> LocalReferencesFinder<'a> {
             .fixture_match_cache
             .entry(definition)
             .or_insert_with(|| {
-                let resolution = fixture_reference_resolution_for_definition(
-                    self.model.db(),
-                    definition,
-                    self.search.target_text,
-                );
+                let resolution =
+                    fixture_reference_resolution_for_definition(self.model.db(), definition);
                 !resolution.roots.is_disjoint(&fixture_resolution.roots)
             })
     }

@@ -2558,6 +2558,31 @@ class C:
     }
 
     #[test]
+    fn references_private_pytest_fixture_parameters() {
+        let source = r#"
+            import pytest
+
+            @pytest.fixture(name="_TestAccess__token")
+            def token(): ...
+
+            class TestAccess:
+                def test_use(self, __token):
+                    print(__token)
+        "#;
+        let default_name = source
+            .replace(r#"(name="_TestAccess__token")"#, "")
+            .replace("def token", "def _TestAccess__token");
+        for source in [source, &default_name] {
+            let declaration =
+                pytest_cursor_test(&source.replace("_TestAccess", "<CURSOR>_TestAccess"));
+            let request = pytest_cursor_test(&source.replace("self, ", "self, <CURSOR>"));
+            let references = declaration.references();
+            assert_eq!(references, request.references());
+            assert!(references.contains("Found 3 references"), "{references}");
+        }
+    }
+
+    #[test]
     fn references_pytest_fixture_relationships_from_explicit_name() {
         let request_test = pytest_cursor_test(
             r#"
