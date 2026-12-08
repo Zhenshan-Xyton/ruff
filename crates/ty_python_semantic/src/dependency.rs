@@ -219,19 +219,13 @@ impl DependencyMetadata {
         importing_file: ProgramFile<'db>,
         imported_module: Module<'db>,
     ) -> Option<&str> {
-        let runtime_module = resolve_real_shadowable_module(
-            db,
-            ImportingFile::File(
-                importing_file.file(db),
-                importing_file.resolver_environment(db),
-            ),
-            imported_module.name(db),
-        )
-        .unwrap_or(imported_module);
-        self.owner(db, runtime_module)
-    }
+        let importing_file = ImportingFile::File(
+            importing_file.file(db),
+            importing_file.resolver_environment(db),
+        );
+        let module = resolve_real_shadowable_module(db, importing_file, imported_module.name(db))
+            .unwrap_or(imported_module);
 
-    fn owner<'db>(&self, db: &'db dyn Db, module: Module<'db>) -> Option<&str> {
         // A namespace can also contain local modules that the package manager doesn't know about.
         // Only attribute concrete modules; inference checks the children of `from ns import x`.
         let search_path = module.search_path(db)?;
@@ -241,26 +235,23 @@ impl DependencyMetadata {
                 return None;
             }
         } else if !search_path.is_site_packages() {
-            if let Some(path) = module
-                .file(db)
-                .and_then(|file| file.path(db).as_system_path())
-                && let Some(owner) = self.editable_owner(path)
-            {
-                return Some(owner);
-            }
-
-            // A local module can shadow an installed distribution with the same import name.
-            // Its name alone is not evidence that the import uses that distribution.
-            if !search_path.is_editable() {
-                return None;
-            }
-
-            // A wheel can own another child of the same namespace. Without an editable source
-            // root, only an entry for this exact module can identify its distribution.
-            return self.module_owner([module.name(db).clone()]);
+            // A local module can shadow an installed distribution. uv records prefixes of paths
+            // in a wheel's `RECORD`. Even an exact name match can refer to a directory in the
+            // wheel when the import resolves to a `.py` file on an editable search path.
+            let path = module.file(db)?.path(db).as_system_path()?;
+            return self.editable_owner(path);
         }
 
-        self.module_owner(module.name(db).ancestors())
+        // Other distributions can contribute to the same namespace. Its only recorded owner
+        // needn't provide this child.
+        let name = module.name(db);
+        self.module_owner(name.ancestors().take_while(|ancestor| {
+            ancestor == name
+                || !matches!(
+                    resolve_real_shadowable_module(db, importing_file, ancestor),
+                    Some(Module::Namespace(_))
+                )
+        }))
     }
 
     fn module_owner(&self, names: impl IntoIterator<Item = ModuleName>) -> Option<&str> {
